@@ -1,6 +1,7 @@
-"""SQLite 持久层：薄片、图组（staging/active/retired）、图片、圈注。"""
+"""SQLite 持久层：薄片、图组（staging/active/retired）、图片、圈注、测量。"""
 from __future__ import annotations
 
+import json
 import os
 import sqlite3
 import uuid
@@ -8,6 +9,10 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from .geometry import GeometryError, ImageFootprint, Rect, validate_rotation, validate_scale
+from .measurement import (
+    JOB_RUNNING,
+    JOB_SUCCEEDED,
+)
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS sections (
@@ -46,6 +51,51 @@ CREATE TABLE IF NOT EXISTS annotations (
     created_at    TEXT NOT NULL,
     PRIMARY KEY (section_id, annotation_no)
 );
+-- 测量草稿：每个圈注一份当前选片 + 台角；revision 每次资料修改单调 +1。
+CREATE TABLE IF NOT EXISTS measurement_sessions (
+    section_id     TEXT NOT NULL,
+    annotation_no  TEXT NOT NULL,
+    group_id       TEXT NOT NULL,
+    draft_json     TEXT NOT NULL,
+    revision       INTEGER NOT NULL DEFAULT 1,
+    created_at     TEXT NOT NULL,
+    updated_at     TEXT NOT NULL,
+    PRIMARY KEY (section_id, annotation_no)
+);
+-- 测量任务：一次生成尝试，启动时快照 revision 与选片；状态机
+-- running -> succeeded / failed / superseded（资料改版后旧任务退回）。
+CREATE TABLE IF NOT EXISTS measurement_jobs (
+    job_id         TEXT PRIMARY KEY,
+    section_id     TEXT NOT NULL,
+    annotation_no  TEXT NOT NULL,
+    group_id       TEXT NOT NULL,
+    revision       INTEGER NOT NULL,
+    snapshot_json  TEXT NOT NULL,
+    status         TEXT NOT NULL CHECK (status IN ('running','succeeded','failed','superseded')),
+    progress_done  INTEGER NOT NULL DEFAULT 0,
+    progress_total INTEGER NOT NULL DEFAULT 0,
+    error_json     TEXT,
+    report_no      TEXT,
+    created_at     TEXT NOT NULL,
+    started_at     TEXT,
+    finished_at    TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_measurement_jobs_session
+    ON measurement_jobs(section_id, annotation_no, created_at);
+-- 已发布报告：不可变快照，report_no 全局按序 R-0001 ...，按号永远可查。
+CREATE TABLE IF NOT EXISTS measurement_reports (
+    report_no      TEXT PRIMARY KEY,
+    report_seq     INTEGER NOT NULL UNIQUE,
+    section_id     TEXT NOT NULL,
+    annotation_no  TEXT NOT NULL,
+    group_id       TEXT NOT NULL,
+    input_revision INTEGER NOT NULL,
+    engine         TEXT NOT NULL,
+    created_at     TEXT NOT NULL,
+    report_json    TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_measurement_reports_session
+    ON measurement_reports(section_id, annotation_no, report_seq);
 """
 
 
@@ -164,6 +214,15 @@ class Database:
 
     def image_path(self, section_id: str, group_id: str, image_id: str) -> Path:
         return self.data_dir / section_id / group_id / f"{image_id}.png"
+
+    def get_image_in_section(self, section_id: str, image_id: str) -> dict | None:
+        """按 image_id 取属于某薄片的图片行（测量复核裁图用）。"""
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM images WHERE image_id = ? AND section_id = ?",
+                (image_id, section_id),
+            ).fetchone()
+        return dict(row) if row else None
 
     def add_image(
         self,
@@ -379,3 +438,394 @@ class Database:
             window = best.crop_pixel_window(target)
             best_row = next(r for r, fp in zip(img_rows, footprints) if fp is best)
             return dict(anno), best, dict(best_row), window
+
+    # ---------- 正交偏光测量：草稿 / 任务 / 报告 ----------
+
+    @staticmethod
+    def _job_dict(row: sqlite3.Row | None) -> dict | None:
+        if row is None:
+            return None
+        data = dict(row)
+        raw_error = data.pop("error_json", None)
+        data["error"] = json.loads(raw_error) if raw_error else None
+        data.pop("snapshot_json", None)
+        return data
+
+    def recover_interrupted_jobs(self) -> int:
+        """服务启动时把残留 running 任务落为 failed（进程退出会杀死线程）。"""
+        with self._connect() as conn:
+            cur = conn.execute(
+                "UPDATE measurement_jobs SET status='failed', finished_at=?, error_json=? "
+                "WHERE status='running'",
+                (_now(), json.dumps(
+                    {"message": "服务重启，该测量任务中断，请重新生成报告"},
+                    ensure_ascii=False,
+                )),
+            )
+            return cur.rowcount
+
+    def save_measurement_draft(
+        self,
+        section_id: str,
+        annotation_no: str,
+        group_id: str,
+        photos: list[dict],
+    ) -> dict:
+        """保存（整体替换）测量选片与台角；每次修改 revision +1。
+
+        photos: [{"image_id": str, "stage_angle": int}, ...]，顺序即录入顺序。
+        校验圈注 / 图组归属 / 图片属于该图组；photo_no 取图片在组内的 seq。
+        """
+        if not photos:
+            raise ValueError("测量照片列表不能为空")
+        with self._connect() as conn:
+            anno = conn.execute(
+                "SELECT 1 FROM annotations WHERE section_id=? AND annotation_no=?",
+                (section_id, annotation_no),
+            ).fetchone()
+            if anno is None:
+                raise KeyError(f"圈注 {annotation_no} 不存在")
+            group = conn.execute(
+                "SELECT * FROM groups WHERE group_id=?", (group_id,)
+            ).fetchone()
+            if group is None:
+                raise KeyError(f"图组 {group_id} 不存在")
+            if group["section_id"] != section_id:
+                raise ValueError(f"图组 {group_id} 不属于薄片 {section_id}")
+
+            img_rows = conn.execute(
+                "SELECT image_id, seq FROM images WHERE group_id=? ORDER BY seq",
+                (group_id,),
+            ).fetchall()
+            seq_by_image = {r["image_id"]: int(r["seq"]) for r in img_rows}
+            if not seq_by_image:
+                raise ValueError(f"图组 {group_id} 还没有照片，不能建立测量")
+
+            snapshot: list[dict] = []
+            seen: set[str] = set()
+            for item in photos:
+                image_id = str(item["image_id"]).strip()
+                angle = item["stage_angle"]
+                if isinstance(angle, bool) or not isinstance(angle, int):
+                    raise ValueError(f"台角必须是整数，收到 {angle!r}")
+                if not image_id:
+                    raise ValueError("image_id 不能为空")
+                if image_id not in seq_by_image:
+                    raise ValueError(
+                        f"照片 {image_id} 不属于图组 {group_id}，测量照片必须来自同一图组",
+                    )
+                if image_id in seen:
+                    raise ValueError(f"照片 {image_id} 在测量列表中重复")
+                seen.add(image_id)
+                snapshot.append({
+                    "image_id": image_id,
+                    "photo_no": seq_by_image[image_id],
+                    "stage_angle": int(angle),
+                })
+
+            now = _now()
+            conn.execute(
+                "INSERT INTO measurement_sessions("
+                "section_id, annotation_no, group_id, draft_json, revision, created_at, updated_at"
+                ") VALUES (?,?,?,?,1,?,?) "
+                "ON CONFLICT(section_id, annotation_no) DO UPDATE SET "
+                "group_id=excluded.group_id, "
+                "draft_json=excluded.draft_json, "
+                "revision=measurement_sessions.revision + 1, "
+                "updated_at=excluded.updated_at",
+                (
+                    section_id, annotation_no, group_id,
+                    json.dumps(snapshot, ensure_ascii=False), now, now,
+                ),
+            )
+            row = conn.execute(
+                "SELECT * FROM measurement_sessions WHERE section_id=? AND annotation_no=?",
+                (section_id, annotation_no),
+            ).fetchone()
+        return dict(row)
+
+    def get_measurement_session(self, section_id: str, annotation_no: str) -> dict | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM measurement_sessions WHERE section_id=? AND annotation_no=?",
+                (section_id, annotation_no),
+            ).fetchone()
+        return dict(row) if row else None
+
+    def measurement_state(self, section_id: str, annotation_no: str) -> dict | None:
+        """组装 GET measurement 的完整状态（草稿 / 结论新旧 / 最近任务 / 最新报告）。"""
+        with self._connect() as conn:
+            sess = conn.execute(
+                "SELECT * FROM measurement_sessions WHERE section_id=? AND annotation_no=?",
+                (section_id, annotation_no),
+            ).fetchone()
+            if sess is None:
+                return None
+            group = conn.execute(
+                "SELECT group_id, status FROM groups WHERE group_id=?",
+                (sess["group_id"],),
+            ).fetchone()
+            report_row = conn.execute(
+                "SELECT * FROM measurement_reports WHERE section_id=? AND annotation_no=? "
+                "ORDER BY report_seq DESC LIMIT 1",
+                (section_id, annotation_no),
+            ).fetchone()
+            job_row = conn.execute(
+                "SELECT * FROM measurement_jobs WHERE section_id=? AND annotation_no=? "
+                "ORDER BY created_at DESC, rowid DESC LIMIT 1",
+                (section_id, annotation_no),
+            ).fetchone()
+            running_row = conn.execute(
+                "SELECT * FROM measurement_jobs WHERE section_id=? AND annotation_no=? "
+                "AND status='running' ORDER BY created_at DESC, rowid DESC LIMIT 1",
+                (section_id, annotation_no),
+            ).fetchone()
+
+        draft_photos = json.loads(sess["draft_json"])
+        latest_report = json.loads(report_row["report_json"]) if report_row else None
+        if latest_report is None:
+            conclusion_state = "no_report"
+        elif int(latest_report["input_revision"]) == int(sess["revision"]):
+            conclusion_state = "current"
+        else:
+            conclusion_state = "stale"  # 资料已改，当前结论待重测
+
+        return {
+            "section_id": section_id,
+            "annotation_no": annotation_no,
+            "has_draft": True,
+            "group_id": sess["group_id"],
+            "group_status": group["status"] if group else None,
+            "revision": int(sess["revision"]),
+            "draft_photos": draft_photos,
+            "conclusion_state": conclusion_state,
+            "latest_report": latest_report,
+            "latest_job": self._job_dict(job_row),
+            "running_job": self._job_dict(running_row),
+        }
+
+    def create_measurement_job(
+        self, section_id: str, annotation_no: str,
+    ) -> tuple[dict, bool]:
+        """从当前草稿创建任务。
+
+        若同一 revision 已有 running 任务则复用（防重复提交）；
+        资料改版后旧 running 任务 revision 不符，会新建任务，旧任务最终退回。
+        返回 (job_dict, 是否新启动线程)。
+        """
+        with self._connect() as conn:
+            sess = conn.execute(
+                "SELECT * FROM measurement_sessions WHERE section_id=? AND annotation_no=?",
+                (section_id, annotation_no),
+            ).fetchone()
+            if sess is None:
+                raise KeyError("该圈注还没有测量草稿，请先提交照片与台角")
+            running = conn.execute(
+                "SELECT * FROM measurement_jobs WHERE section_id=? AND annotation_no=? "
+                "AND status='running' ORDER BY created_at DESC, rowid DESC LIMIT 1",
+                (section_id, annotation_no),
+            ).fetchone()
+            if running is not None and int(running["revision"]) == int(sess["revision"]):
+                return self._job_dict(running), False
+
+            job_id = new_id("job")
+            now = _now()
+            snapshot = json.loads(sess["draft_json"])
+            conn.execute(
+                "INSERT INTO measurement_jobs("
+                "job_id, section_id, annotation_no, group_id, revision, snapshot_json, "
+                "status, progress_done, progress_total, created_at, started_at"
+                ") VALUES (?,?,?,?,?,?, 'running', 0, ?, ?, ?)",
+                (
+                    job_id, section_id, annotation_no, sess["group_id"],
+                    int(sess["revision"]), sess["draft_json"],
+                    len(snapshot), now, now,
+                ),
+            )
+            row = conn.execute(
+                "SELECT * FROM measurement_jobs WHERE job_id=?", (job_id,),
+            ).fetchone()
+        return self._job_dict(row), True
+
+    def get_job(self, job_id: str) -> dict | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM measurement_jobs WHERE job_id=?", (job_id,)
+            ).fetchone()
+        return self._job_dict(row)
+
+    def get_job_raw(self, job_id: str) -> dict | None:
+        """供后台 runner 使用：保留 snapshot_json 等全部列的普通 dict。"""
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM measurement_jobs WHERE job_id=?", (job_id,)
+            ).fetchone()
+        return dict(row) if row is not None else None
+
+    def get_job_row(self, job_id: str) -> sqlite3.Row | None:
+        with self._connect() as conn:
+            return conn.execute(
+                "SELECT * FROM measurement_jobs WHERE job_id=?", (job_id,)
+            ).fetchone()
+
+    def job_is_current(self, job_id: str) -> bool:
+        """任务仍在 running 且其快照 revision 等于会话当前 revision。"""
+        with self._connect() as conn:
+            job = conn.execute(
+                "SELECT status, revision, section_id, annotation_no "
+                "FROM measurement_jobs WHERE job_id=?", (job_id,)
+            ).fetchone()
+            if job is None or job["status"] != JOB_RUNNING:
+                return False
+            sess = conn.execute(
+                "SELECT revision FROM measurement_sessions "
+                "WHERE section_id=? AND annotation_no=?",
+                (job["section_id"], job["annotation_no"]),
+            ).fetchone()
+            return sess is not None and int(sess["revision"]) == int(job["revision"])
+
+    def update_job_progress(self, job_id: str, done: int, total: int) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                "UPDATE measurement_jobs SET progress_done=?, progress_total=? "
+                "WHERE job_id=?", (int(done), int(total), job_id),
+            )
+
+    def mark_job_superseded(self, job_id: str, message: str) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                "UPDATE measurement_jobs SET status='superseded', finished_at=?, error_json=? "
+                "WHERE job_id=? AND status='running'",
+                (_now(), json.dumps({"message": message}, ensure_ascii=False), job_id),
+            )
+
+    def complete_job_failure(self, job_id: str, error_doc: dict) -> str | None:
+        """任务失败落库；若期间草稿已改版则改记 superseded（旧结果退回）。"""
+        with self._connect() as conn:
+            job = conn.execute(
+                "SELECT * FROM measurement_jobs WHERE job_id=?", (job_id,)
+            ).fetchone()
+            if job is None or job["status"] != JOB_RUNNING:
+                return None
+            sess = conn.execute(
+                "SELECT revision FROM measurement_sessions "
+                "WHERE section_id=? AND annotation_no=?",
+                (job["section_id"], job["annotation_no"]),
+            ).fetchone()
+            now = _now()
+            if sess is None or int(sess["revision"]) != int(job["revision"]):
+                conn.execute(
+                    "UPDATE measurement_jobs SET status='superseded', finished_at=?, "
+                    "error_json=? WHERE job_id=?",
+                    (now, json.dumps(
+                        {"message": "生成期间资料已变更，旧结果退回",
+                         "original_error": error_doc},
+                        ensure_ascii=False,
+                    ), job_id),
+                )
+                return "superseded"
+            conn.execute(
+                "UPDATE measurement_jobs SET status='failed', finished_at=?, error_json=? "
+                "WHERE job_id=?",
+                (now, json.dumps(error_doc, ensure_ascii=False), job_id),
+            )
+            return "failed"
+
+    def complete_job_success(self, job_id: str, document: dict) -> str | None:
+        """计算成功后的 revision CAS：仍为当前版本才发布不可变报告。
+
+        返回 report_no；若任务已终结或资料已改版（旧结果退回）返回 None。
+        """
+        with self._connect() as conn:
+            job = conn.execute(
+                "SELECT * FROM measurement_jobs WHERE job_id=?", (job_id,)
+            ).fetchone()
+            if job is None or job["status"] != JOB_RUNNING:
+                return None
+            sess = conn.execute(
+                "SELECT revision FROM measurement_sessions "
+                "WHERE section_id=? AND annotation_no=?",
+                (job["section_id"], job["annotation_no"]),
+            ).fetchone()
+            now = _now()
+            if sess is None or int(sess["revision"]) != int(job["revision"]):
+                conn.execute(
+                    "UPDATE measurement_jobs SET status='superseded', finished_at=?, "
+                    "error_json=? WHERE job_id=?",
+                    (now, json.dumps(
+                        {"message": "报告生成期间资料已变更，旧结果退回"},
+                        ensure_ascii=False,
+                    ), job_id),
+                )
+                return None
+
+            seq_row = conn.execute(
+                "SELECT COALESCE(MAX(report_seq), 0) + 1 AS n "
+                "FROM measurement_reports",
+            ).fetchone()
+            seq = int(seq_row["n"])
+            report_no = f"R-{seq:04d}"
+            document["report_no"] = report_no
+            document.setdefault("created_at", now)
+            conn.execute(
+                "INSERT INTO measurement_reports("
+                "report_no, report_seq, section_id, annotation_no, group_id, "
+                "input_revision, engine, created_at, report_json"
+                ") VALUES (?,?,?,?,?,?,?,?,?)",
+                (
+                    report_no, seq, job["section_id"], job["annotation_no"],
+                    job["group_id"], int(job["revision"]),
+                    document.get("engine", "cross-polar-gray-mean-v1"),
+                    document["created_at"],
+                    json.dumps(document, ensure_ascii=False),
+                ),
+            )
+            conn.execute(
+                "UPDATE measurement_jobs SET status=?, report_no=?, "
+                "progress_done=progress_total, finished_at=? WHERE job_id=?",
+                (JOB_SUCCEEDED, report_no, now, job_id),
+            )
+            return report_no
+
+    def list_measurement_reports(
+        self, section_id: str, annotation_no: str,
+    ) -> list[dict]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT report_no, report_seq, section_id, annotation_no, group_id, "
+                "input_revision, engine, created_at, report_json "
+                "FROM measurement_reports WHERE section_id=? AND annotation_no=? "
+                "ORDER BY report_seq DESC",
+                (section_id, annotation_no),
+            ).fetchall()
+        summaries = []
+        for row in rows:
+            doc = json.loads(row["report_json"])
+            summaries.append({
+                "report_no": row["report_no"],
+                "report_seq": int(row["report_seq"]),
+                "section_id": row["section_id"],
+                "annotation_no": row["annotation_no"],
+                "group_id": row["group_id"],
+                "input_revision": int(row["input_revision"]),
+                "engine": row["engine"],
+                "created_at": row["created_at"],
+                "darkest_direction_degs": doc.get("darkest_direction_degs", []),
+                "darkest_directions": [
+                    {
+                        "direction_deg": d["direction_deg"],
+                        "mean_gray": d["mean_gray"],
+                        "photo_nos": d["photo_nos"],
+                    }
+                    for d in doc.get("darkest_directions", [])
+                ],
+            })
+        return summaries
+
+    def get_measurement_report(self, report_no: str) -> dict | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT report_json FROM measurement_reports WHERE report_no=?",
+                (report_no,),
+            ).fetchone()
+        return json.loads(row["report_json"]) if row else None
